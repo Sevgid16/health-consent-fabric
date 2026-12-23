@@ -15,8 +15,21 @@ Health Data Sharing: Evaluating Queuing and Capacity Reservation Approaches"**
   - `GrantConsent` creates a consent record or re-opens a revoked one
   - `RevokeConsent` withdraws consent and emits a `ConsentRevoked` event
   - `ReadConsent` returns the current record
+- A connector service (`connector/`) that listens for these events through the Fabric Gateway,
+  records the moment each revocation is received (t₁) and lists the institutions to notify
+- A shell script (`scripts/env.sh`) with CLI settings and short commands for testing
 
 Only consent records are kept on the ledger. Health data itself is never written to the blockchain.
+
+```
+Patient ──RevokeConsent──▶ Fabric (consent chaincode)
+                                │  ConsentRevoked event
+                                ▼
+                        Connector service   ← t₁ recorded here
+                                │
+                                ▼
+                 institutions to notify: A, B, C
+```
 
 ## Consent record
 
@@ -99,44 +112,67 @@ To redeploy after a code change, increase the version and sequence:
 
 ## Usage
 
-Run these in `test-network`, in the same terminal window.
+### Load the CLI settings
 
-Set the CLI to act as Org1:
-
-```bash
-export PATH=${PWD}/../bin:$PATH
-export FABRIC_CFG_PATH=$PWD/../config/
-export CORE_PEER_TLS_ENABLED=true
-export CORE_PEER_LOCALMSPID=Org1MSP
-export CORE_PEER_TLS_ROOTCERT_FILE=${PWD}/organizations/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/tls/ca.crt
-export CORE_PEER_MSPCONFIGPATH=${PWD}/organizations/peerOrganizations/org1.example.com/users/Admin@org1.example.com/msp
-export CORE_PEER_ADDRESS=localhost:7051
-```
-
-Define a helper for transactions (endorsed by both organizations):
+`scripts/env.sh` sets the `peer` CLI to act as Org1 and defines short commands. Load it once per terminal tab:
 
 ```bash
-invoke() {
-  peer chaincode invoke -o localhost:7050 --ordererTLSHostnameOverride orderer.example.com --tls \
-    --cafile "${PWD}/organizations/ordererOrganizations/example.com/orderers/orderer.example.com/msp/tlscacerts/tlsca.example.com-cert.pem" \
-    -C mychannel -n consent \
-    --peerAddresses localhost:7051 --tlsRootCertFiles "${PWD}/organizations/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/tls/ca.crt" \
-    --peerAddresses localhost:9051 --tlsRootCertFiles "${PWD}/organizations/peerOrganizations/org2.example.com/peers/peer0.org2.example.com/tls/ca.crt" \
-    -c "$1"
-}
+source ~/fabric/fabric-samples/health-consent-fabric/scripts/env.sh
 ```
 
-A shell function is used instead of a variable because zsh (the macOS default shell) does not split a variable into words.
+To load it automatically in every new tab:
 
-Grant, revoke and read:
+```bash
+echo 'source ~/fabric/fabric-samples/health-consent-fabric/scripts/env.sh' >> ~/.zshrc
+```
+
+### Grant, revoke and read
+
+```bash
+grant P001 DR01         # GrantConsent with scope lab_results and holders A, B, C
+revoke P001 DR01        # RevokeConsent
+readconsent P001 DR01   # ReadConsent
+```
+
+The full forms are also available:
 
 ```bash
 invoke '{"function":"GrantConsent","Args":["P001","DR01","lab_results","[\"A\",\"B\",\"C\"]"]}'
-invoke '{"function":"RevokeConsent","Args":["P001","DR01"]}'
-peer chaincode query -C mychannel -n consent -c '{"Args":["ReadConsent","P001","DR01"]}'
+query '{"Args":["ReadConsent","P001","DR01"]}'
 ```
 
-Wait 2–3 seconds after an `invoke` before reading, so the transaction is committed.
+`invoke` sends a transaction endorsed by both organizations; `query` only reads. Wait 2–3 seconds after a
+transaction before reading, so it is committed. Shell functions are used instead of a variable holding the
+command because zsh (the macOS default shell) does not split a variable into words.
+
+### Run the connector service
+
+In a separate terminal tab:
+
+```bash
+cd ~/fabric/fabric-samples/health-consent-fabric/connector
+npm install
+npm run build
+npm start
+```
+
+It prints each event as it arrives:
+
+```
+[İZİN] 2026-12-23T07:28:33.270Z hasta=P003 izinli=DR01 sürüm=1
+
+[İPTAL] t1=2026-12-23T07:28:40.922Z
+  hasta=P003 izinli=DR01 sürüm=2
+  bildirilecek kurumlar: A, B, C
+  blok=17 tx=296cc438...
+```
+
+Each revocation is also appended to `connector/revocations.csv`:
+`t1, patientId, granteeId, version, holders, blockNumber, txId`.
+
+The connector connects as Org1's `User1` with the test network's credentials. t₁ is the server time at
+which the event is received; Fabric only delivers chaincode events after the transaction is committed in a block.
+Stop it with `Ctrl + C`.
 
 ## Test results
 
@@ -148,25 +184,33 @@ Wait 2–3 seconds after an `invoke` before reading, so the transaction is commi
 | 4 | Read a missing record | Error: no consent record | Passed |
 | 5 | Revoke a missing record | Error: no consent record | Passed |
 | 6 | Revoke an already revoked record | First revoke gives version 4, second returns an error | Passed |
+| 7 | Connector receives events | `ConsentGranted` and `ConsentRevoked` printed with version, holders and block | Passed |
 
 ## Project structure
 
 ```
 health-consent-fabric/
 ├── README.md
-└── chaincode/
-    ├── package.json
-    ├── tsconfig.json
-    └── src/
-        ├── index.ts            # exports the contract
-        ├── consent.ts          # consent record fields
-        └── consentContract.ts  # GrantConsent, RevokeConsent, ReadConsent
+├── chaincode/
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── src/
+│       ├── index.ts            # exports the contract
+│       ├── consent.ts          # consent record fields
+│       └── consentContract.ts  # GrantConsent, RevokeConsent, ReadConsent
+├── connector/
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── src/
+│       └── app.ts              # listens for consent events, records t₁
+└── scripts/
+    └── env.sh                  # CLI settings and short commands
 ```
 
 ## Next steps
 
-- Connector service (TypeScript, Fabric Gateway) that listens for `ConsentRevoked` events and records the moment each revocation is received (t₁)
-- Institution services and an acknowledgement tracker to measure revocation enforcement delay (t₂ − t₁)
+- Institution services that receive revocation notifications from the connector and block access locally
+- An acknowledgement tracker to measure revocation enforcement delay (t₂ − t₁)
 
 ## Stopping the network
 
